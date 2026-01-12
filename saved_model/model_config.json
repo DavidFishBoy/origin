@@ -1,0 +1,22 @@
+{
+  "observation_window": 50,
+  "num_agents_per_episode": 3,
+  "num_episodes": 50,
+  "train_split": 0.7,
+  "learning_rate": 0.001,
+  "gamma": 0.95,
+  "epsilon_start": 1.0,
+  "epsilon_min": 0.01,
+  "epsilon_decay": 0.995,
+  "replay_buffer_size": 10000,
+  "batch_size": 64,
+  "target_update_freq": 10,
+  "validation_freq": 10,
+  "max_positions": 2,
+  "model_save_path": "D:\\Python Projects\\saved_model",
+  "inactivity_threshold": 200,
+  "reward_threshold": -100,
+  "reward_scale": 0.01,
+  "max_position_bars": 10,
+  "enable_dashboard": true
+}

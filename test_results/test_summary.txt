@@ -1,0 +1,28 @@
+======================================================================
+MODEL TEST SUMMARY
+======================================================================
+
+Model Path: D:\CNN Project\saved_model\best_dqn_model.h5
+Data Path: D:\CNN Project\processed_data_with_indicators.csv
+Test Date: 2025-10-27 17:22:15.525091
+
+Dataset Size: 20701 bars
+Steps Completed: 20651/20651
+Test Duration: 227.55 seconds
+
+======================================================================
+TRADING RESULTS
+======================================================================
+Total Trades:     4133
+  Long Trades:    0
+  Short Trades:   4133
+Winning Trades:   1936 (46.8%)
+Losing Trades:    2197
+
+Cumulative Reward: -1643.80
+Peak Reward:       169.40
+Total Profit:      9022.10
+Total Loss:        -10705.80
+Average Win:       4.66
+Average Loss:      -4.87
+Profit Factor:     0.84

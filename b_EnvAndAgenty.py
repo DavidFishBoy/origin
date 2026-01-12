@@ -1,0 +1,530 @@
+import pandas as pd
+import numpy as np
+from typing import List, Tuple, Optional
+from a_SettingsAndFunctions import LOCAL_PATH, load_local_data
+
+
+class Position:
+    """Represents a single trading position"""
+    def __init__(self, position_id: int, action: str, entry_time: pd.Timestamp, entry_price: float, entry_bar: int):
+        self.position_id = position_id
+        self.action = action  # 'buy' or 'sell'
+        self.entry_time = entry_time
+        self.entry_price = entry_price
+        self.entry_bar = entry_bar  # Track which bar position was opened
+        self.exit_time = None
+        self.exit_price = None
+        self.reward = 0.0
+        self.is_closed = False
+        self.last_mark_price = entry_price  # Track last price for mark-to-market
+
+    def bars_open(self, current_bar: int) -> int:
+        """Calculate how many bars this position has been open"""
+        return current_bar - self.entry_bar
+
+    def should_auto_close(self, current_bar: int, max_bars: int = 10) -> bool:
+        """Check if position should be auto-closed (open too long)"""
+        return self.bars_open(current_bar) >= max_bars
+
+    def get_unrealized_pnl(self, current_price: float) -> float:
+        """Calculate unrealized P&L at current price"""
+        if self.is_closed:
+            return 0.0
+
+        if self.action == 'sell':
+            # Short position: profit when price goes down
+            return self.entry_price - current_price
+        elif self.action == 'buy':
+            # Long position: profit when price goes up
+            return current_price - self.entry_price
+        return 0.0
+
+    def get_mark_to_market_change(self, current_price: float) -> float:
+        """
+        Calculate change in unrealized P&L since last mark
+        This is the incremental reward for holding the position
+        """
+        if self.is_closed:
+            return 0.0
+
+        current_pnl = self.get_unrealized_pnl(current_price)
+        last_pnl = self.get_unrealized_pnl(self.last_mark_price)
+        change = current_pnl - last_pnl
+
+        # Update last mark price
+        self.last_mark_price = current_price
+
+        return change
+
+    def close_position(self, exit_time: pd.Timestamp, exit_price: float):
+        """
+        Close the position and calculate FINAL reward
+        Since we use mark-to-market, we only return the CHANGE from last mark to exit
+        """
+        self.exit_time = exit_time
+        self.exit_price = exit_price
+        self.is_closed = True
+
+        # Calculate total reward based on action type
+        if self.action == 'sell':
+            # Profit when price goes down (short position)
+            self.reward = self.entry_price - self.exit_price
+        elif self.action == 'buy':
+            # Profit when price goes up (long position)
+            self.reward = self.exit_price - self.entry_price
+
+        # Return only the CHANGE since last mark (to avoid double counting)
+        # We've already given rewards via mark-to-market up to last_mark_price
+        final_change = self.get_unrealized_pnl(exit_price) - self.get_unrealized_pnl(self.last_mark_price)
+
+        return final_change
+
+
+class Agent:
+    """Trading agent that can manage multiple positions"""
+    def __init__(self, agent_id: int, max_positions: int = 2, reward_scale: float = 1.0):
+        self.agent_id = agent_id
+        self.max_positions = max_positions
+        self.positions: List[Position] = []
+        self.closed_positions: List[Position] = []
+        self.cumulative_reward = 0.0
+        self.peak_reward = 0.0  # Track the highest cumulative reward achieved
+        self.last_action_bar = 0
+        self.is_active = True
+        self.position_counter = 0
+        self.reward_scale = reward_scale  # Scale factor for normalizing rewards (e.g., 0.01 = divide by 100)
+
+    def can_open_position(self) -> bool:
+        """Check if agent can open a new position"""
+        open_positions = [p for p in self.positions if not p.is_closed]
+        return len(open_positions) < self.max_positions
+
+    def open_position(self, action: str, entry_time: pd.Timestamp, entry_price: float, entry_bar: int, current_close: float = None) -> Optional[Position]:
+        """
+        Open a new position (buy or sell)
+        current_close: The close price of the current bar (for mark-to-market initialization)
+        """
+        if not self.can_open_position():
+            return None
+
+        if action not in ['buy', 'sell']:
+            return None
+
+        position = Position(self.position_counter, action, entry_time, entry_price, entry_bar)
+
+        # Initialize last_mark_price to current close to avoid intra-bar slippage penalty
+        if current_close is not None:
+            position.last_mark_price = current_close
+
+        self.positions.append(position)
+        self.position_counter += 1
+        return position
+
+    def close_position(self, position_id: int, exit_time: pd.Timestamp, exit_price: float) -> float:
+        """
+        Close a specific position
+        Returns scaled reward for training (final change since last mark)
+        Note: cumulative_reward already updated via mark-to-market, no need to add here
+        """
+        for position in self.positions:
+            if position.position_id == position_id and not position.is_closed:
+                final_change = position.close_position(exit_time, exit_price)
+                # DON'T add to cumulative_reward - already done in mark-to-market!
+                # Just update peak in case this final change pushes it higher
+                self.cumulative_reward += final_change  # Add the final change
+                self.peak_reward = max(self.peak_reward, self.cumulative_reward)
+                self.closed_positions.append(position)
+                return final_change * self.reward_scale  # Return SCALED for training
+        return 0.0
+
+    def close_all_positions(self, exit_time: pd.Timestamp, exit_price: float) -> float:
+        """
+        Close all open positions
+        Returns total scaled reward for training (sum of final changes)
+        """
+        total_reward = 0.0
+        for position in self.positions:
+            if not position.is_closed:
+                final_change = position.close_position(exit_time, exit_price)
+                self.cumulative_reward += final_change  # Add the final change
+                self.peak_reward = max(self.peak_reward, self.cumulative_reward)
+                self.closed_positions.append(position)
+                total_reward += final_change * self.reward_scale  # Return SCALED for training
+        return total_reward
+
+    def get_open_positions(self) -> List[Position]:
+        """Get all currently open positions"""
+        return [p for p in self.positions if not p.is_closed]
+
+    def calculate_mark_to_market_reward(self, current_price: float) -> float:
+        """
+        Calculate mark-to-market reward for all open positions
+        This gives feedback on unrealized P&L changes each step
+        Returns scaled reward for training
+        """
+        total_mtm_change = 0.0
+
+        for position in self.get_open_positions():
+            mtm_change = position.get_mark_to_market_change(current_price)
+            total_mtm_change += mtm_change
+            # Update cumulative reward with unrealized changes
+            self.cumulative_reward += mtm_change
+            self.peak_reward = max(self.peak_reward, self.cumulative_reward)
+
+        return total_mtm_change * self.reward_scale  # Return SCALED for training
+
+    def auto_close_old_positions(self, current_bar: int, current_time: pd.Timestamp,
+                                 close_price: float, max_bars: int = 10) -> float:
+        """
+        Automatically close positions that have been open too long
+        Returns total scaled reward from auto-closed positions (final changes)
+        """
+        total_reward = 0.0
+
+        for position in self.get_open_positions():
+            if position.should_auto_close(current_bar, max_bars):
+                final_change = position.close_position(current_time, close_price)
+                self.cumulative_reward += final_change  # Add the final change
+                self.peak_reward = max(self.peak_reward, self.cumulative_reward)
+                self.closed_positions.append(position)
+                total_reward += final_change * self.reward_scale  # Return SCALED for training
+
+        return total_reward
+
+    def take_action(self, action: str, current_bar: int, current_time: pd.Timestamp,
+                   open_price: float, close_price: float, position_id: Optional[int] = None) -> float:
+        """
+        Execute an action and return immediate reward
+        Actions: 'buy', 'sell', 'hold', 'take'
+        - buy/sell: Open new positions at open price
+        - take: Close position at close price
+        - hold: Do nothing
+        """
+        reward = 0.0
+
+        if action == 'buy':
+            position = self.open_position('buy', current_time, open_price, current_bar, close_price)
+            if position:
+                self.last_action_bar = current_bar
+
+        elif action == 'sell':
+            position = self.open_position('sell', current_time, open_price, current_bar, close_price)
+            if position:
+                self.last_action_bar = current_bar
+
+        elif action == 'take':
+            if position_id is not None:
+                # Close specific position
+                reward = self.close_position(position_id, current_time, close_price)
+                self.last_action_bar = current_bar
+            else:
+                # Close all positions if no specific ID provided
+                reward = self.close_all_positions(current_time, close_price)
+                if reward != 0:
+                    self.last_action_bar = current_bar
+
+        elif action == 'hold':
+            # If agent has open positions, holding them is an active decision
+            if len(self.get_open_positions()) > 0:
+                self.last_action_bar = current_bar
+            # If no positions, it's just idle - don't update last_action_bar
+
+        return reward
+
+    def check_termination(self, current_bar: int, inactivity_threshold: int = 500,
+                         reward_threshold: float = -50) -> Tuple[bool, str]:
+        """
+        Check if agent should be terminated
+        Returns: (should_terminate, reason)
+
+        Args:
+            current_bar: Current bar number
+            inactivity_threshold: Bars without action before termination (default: 500)
+            reward_threshold: Drawdown from peak before termination (default: 100 points)
+
+        New logic: Agent terminates if reward drops >100 from peak
+        Example: Peak = 1200, Current = 1099 → Drawdown = 101 → TERMINATE
+        """
+        # Check inactivity
+        if current_bar - self.last_action_bar > inactivity_threshold:
+            self.is_active = False
+            return True, f"Inactive for {current_bar - self.last_action_bar} bars"
+
+        # Check drawdown from peak (NEW LOGIC)
+        # If peak_reward > 0 and current reward drops more than threshold from peak
+        drawdown = self.peak_reward - self.cumulative_reward
+        if drawdown > abs(reward_threshold):  # abs() so we can pass -100 as threshold
+            self.is_active = False
+            return True, f"Drawdown {drawdown:.2f} from peak {self.peak_reward:.2f} exceeds {abs(reward_threshold)}"
+
+        return False, ""
+
+    def get_state(self) -> dict:
+        """Get current agent state"""
+        return {
+            'agent_id': self.agent_id,
+            'is_active': self.is_active,
+            'cumulative_reward': self.cumulative_reward,
+            'peak_reward': self.peak_reward,
+            'drawdown': self.peak_reward - self.cumulative_reward,
+            'open_positions': len(self.get_open_positions()),
+            'total_positions': len(self.positions),
+            'closed_positions': len(self.closed_positions),
+            'last_action_bar': self.last_action_bar
+        }
+
+
+class TradingEnvironment:
+    """Stock trading environment using real datetime and OHLC data"""
+    def __init__(self, data_path: str = LOCAL_PATH, inactivity_threshold: int = 500,
+                 reward_threshold: float = -50, reward_scale: float = 1.0, max_position_bars: int = 10):
+        """Initialize environment with data from CSV"""
+        # Load data
+        self.raw_data = load_local_data(data_path)
+
+        # Convert time to datetime
+        self.raw_data['datetime'] = pd.to_datetime(self.raw_data['time'], unit='s') + pd.Timedelta(hours=7)
+
+        # Keep only necessary columns for trading
+        self.data = self.raw_data[['datetime', 'open', 'close']].copy()
+        self.data.reset_index(drop=True, inplace=True)
+
+        # Environment state
+        self.current_bar = 0
+        self.max_bars = len(self.data)
+        self.agents: List[Agent] = []
+        self.terminated_agents: List[Agent] = []
+
+        # Termination thresholds and reward scaling
+        self.inactivity_threshold = inactivity_threshold
+        self.reward_threshold = reward_threshold
+        self.reward_scale = reward_scale  # Scale for normalizing rewards
+        self.max_position_bars = max_position_bars  # Max bars a position can stay open
+
+        print(f"TradingEnvironment initialized with {self.max_bars} bars")
+        print(f"Time range: {self.data['datetime'].iloc[0]} to {self.data['datetime'].iloc[-1]}")
+        print(f"Auto-close positions after {max_position_bars} bars")
+
+    def reset(self):
+        """Reset environment to initial state"""
+        self.current_bar = 0
+        self.agents = []
+        self.terminated_agents = []
+        return self.get_current_state()
+
+    def add_agent(self, max_positions: int = 2, reward_scale: float = 1.0) -> Agent:
+        """Add a new agent to the environment"""
+        agent_id = len(self.agents) + len(self.terminated_agents)
+        agent = Agent(agent_id, max_positions, reward_scale)
+        self.agents.append(agent)
+        return agent
+
+    def add_multiple_agents(self, num_agents: int, max_positions: int = 2) -> List[Agent]:
+        """Add multiple agents at once"""
+        new_agents = []
+        for _ in range(num_agents):
+            agent = self.add_agent(max_positions)
+            new_agents.append(agent)
+        return new_agents
+
+    def get_current_state(self) -> dict:
+        """Get current environment state"""
+        if self.current_bar >= self.max_bars:
+            return None
+
+        current_row = self.data.iloc[self.current_bar]
+        return {
+            'bar': self.current_bar,
+            'time': current_row['datetime'],
+            'open': current_row['open'],
+            'close': current_row['close'],
+            'active_agents': len(self.agents),
+            'terminated_agents': len(self.terminated_agents)
+        }
+
+    def step(self, agent_actions: dict) -> Tuple[dict, dict, bool]:
+        """
+        Execute one step in the environment
+
+        Args:
+            agent_actions: dict mapping agent_id to (action, position_id)
+                          e.g., {0: ('buy', None), 1: ('take', 0)}
+
+        Returns:
+            next_state: Current state after step
+            rewards: dict mapping agent_id to reward received
+            done: whether episode is finished
+        """
+        if self.current_bar >= self.max_bars:
+            return None, {}, True
+
+        # Get current bar data
+        current_state = self.get_current_state()
+        current_time = current_state['time']
+        open_price = current_state['open']
+        close_price = current_state['close']
+
+        rewards = {}
+
+        # FIRST: Calculate mark-to-market rewards for open positions (unrealized P&L changes)
+        for agent in self.agents:
+            mtm_reward = agent.calculate_mark_to_market_reward(close_price)
+            rewards[agent.agent_id] = mtm_reward  # Start with mark-to-market changes
+
+        # SECOND: Auto-close old positions before processing new actions
+        for agent in self.agents:
+            auto_close_reward = agent.auto_close_old_positions(
+                self.current_bar, current_time, close_price, self.max_position_bars
+            )
+            rewards[agent.agent_id] += auto_close_reward  # Add auto-close rewards
+
+        # THIRD: Execute agent actions
+        for agent in self.agents:
+            if agent.agent_id in agent_actions:
+                action, position_id = agent_actions[agent.agent_id]
+                reward = agent.take_action(action, self.current_bar, current_time,
+                                          open_price, close_price, position_id)
+                rewards[agent.agent_id] += reward  # Add action rewards
+
+        # Check for agent termination
+        agents_to_remove = []
+        for agent in self.agents:
+            should_terminate, reason = agent.check_termination(
+                self.current_bar, self.inactivity_threshold, self.reward_threshold
+            )
+            if should_terminate:
+                print(f"Agent {agent.agent_id} terminated: {reason}")
+                agents_to_remove.append(agent)
+                self.terminated_agents.append(agent)
+
+        # Remove terminated agents
+        for agent in agents_to_remove:
+            self.agents.remove(agent)
+
+        # Move to next bar
+        self.current_bar += 1
+
+        # Check if episode is done
+        done = self.current_bar >= self.max_bars or len(self.agents) == 0
+
+        next_state = self.get_current_state() if not done else None
+
+        return next_state, rewards, done
+
+    def get_agent_states(self) -> List[dict]:
+        """Get states of all active agents"""
+        return [agent.get_state() for agent in self.agents]
+
+    def get_all_agent_states(self) -> dict:
+        """Get states of both active and terminated agents"""
+        return {
+            'active': [agent.get_state() for agent in self.agents],
+            'terminated': [agent.get_state() for agent in self.terminated_agents]
+        }
+
+    def close_all_agent_positions(self):
+        """Close all positions for all agents (useful at end of episode)"""
+        if self.current_bar >= self.max_bars:
+            return
+
+        current_state = self.get_current_state()
+        current_time = current_state['time']
+        close_price = current_state['close']
+
+        for agent in self.agents:
+            agent.close_all_positions(current_time, close_price)
+
+    def get_summary(self) -> dict:
+        """Get summary of environment and all agents"""
+        all_agents = self.agents + self.terminated_agents
+
+        return {
+            'total_bars': self.max_bars,
+            'current_bar': self.current_bar,
+            'total_agents': len(all_agents),
+            'active_agents': len(self.agents),
+            'terminated_agents': len(self.terminated_agents),
+            'agent_rewards': {agent.agent_id: agent.cumulative_reward for agent in all_agents},
+            'best_agent': max(all_agents, key=lambda a: a.cumulative_reward).agent_id if all_agents else None,
+            'best_reward': max([a.cumulative_reward for a in all_agents]) if all_agents else 0.0
+        }
+
+
+# Example usage and testing
+if __name__ == "__main__":
+    print("=== Testing TradingEnvironment and Agent System ===\n")
+
+    # Create environment
+    env = TradingEnvironment()
+    env.reset()
+
+    # Add multiple agents
+    num_agents = 3
+    agents = env.add_multiple_agents(num_agents, max_positions=2)
+    print(f"\nAdded {num_agents} agents to the environment\n")
+
+    # Run simple test with random actions
+    print("Running simulation with random actions...\n")
+
+    steps = 0
+    max_steps = 200  # Limit steps for testing
+
+    while steps < max_steps:
+        current_state = env.get_current_state()
+        if current_state is None:
+            break
+
+        # Generate random actions for each agent
+        agent_actions = {}
+        for agent in env.agents:
+            # Random action selection
+            action_choice = np.random.choice(['buy', 'sell', 'hold', 'take'], p=[0.1, 0.1, 0.7, 0.1])
+
+            # If take action, select random open position
+            position_id = None
+            if action_choice == 'take':
+                open_positions = agent.get_open_positions()
+                if open_positions:
+                    position_id = np.random.choice([p.position_id for p in open_positions])
+                else:
+                    action_choice = 'hold'
+
+            agent_actions[agent.agent_id] = (action_choice, position_id)
+
+        # Execute step
+        next_state, rewards, done = env.step(agent_actions)
+        steps += 1
+
+        # Print progress every 50 steps
+        if steps % 50 == 0:
+            print(f"Step {steps}: Bar {current_state['bar']}, Time {current_state['time']}")
+            print(f"  Active agents: {len(env.agents)}, Terminated: {len(env.terminated_agents)}")
+            if rewards:
+                print(f"  Rewards: {rewards}")
+
+        if done:
+            break
+
+    # Close all remaining positions
+    env.close_all_agent_positions()
+
+    # Print summary
+    print("\n=== Simulation Complete ===\n")
+    summary = env.get_summary()
+    print(f"Total steps: {steps}")
+    print(f"Active agents: {summary['active_agents']}")
+    print(f"Terminated agents: {summary['terminated_agents']}")
+    print(f"\nAgent Cumulative Rewards:")
+    for agent_id, reward in summary['agent_rewards'].items():
+        print(f"  Agent {agent_id}: {reward:.2f}")
+    print(f"\nBest Agent: {summary['best_agent']} with reward: {summary['best_reward']:.2f}")
+
+    # Print detailed agent states
+    print("\n=== Agent Details ===")
+    all_states = env.get_all_agent_states()
+    print("\nActive Agents:")
+    for state in all_states['active']:
+        print(f"  {state}")
+    print("\nTerminated Agents:")
+    for state in all_states['terminated']:
+        print(f"  {state}")
